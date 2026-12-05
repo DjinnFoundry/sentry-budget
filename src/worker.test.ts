@@ -261,6 +261,86 @@ describe('createWorkerReporter', () => {
     await expect(report(new Error('x'))).resolves.toEqual({ sent: true });
   });
 
+  describe('una ráfaga concurrente en el mismo isolate', () => {
+    /** Como la Cache API de verdad: leer y escribir ceden el turno antes de tocar nada. */
+    function cacheLenta(): CacheLike & { almacen: Map<string, string> } {
+      const cache = cacheFalsa();
+      return {
+        almacen: cache.almacen,
+        async match(request) {
+          await Promise.resolve();
+          return cache.match(request);
+        },
+        async put(request, response) {
+          await Promise.resolve();
+          return cache.put(request, response);
+        },
+      };
+    }
+
+    /** Cincuenta issues distintos: palabras, no números, que los números se aplanan. */
+    const RAFAGA = PALABRAS.flatMap((a) => PALABRAS.map((b) => `falla ${a} ${b}`)).slice(0, 50);
+
+    it('no pasa del tope por isolate y lo deja agotado', async () => {
+      const report = reportero({
+        cache: cacheLenta(), limits: { perLoad: 10, perDay: 99, perIssue: 99 },
+      });
+      const resultados = await Promise.all(RAFAGA.map((m) => report(new Error(m))));
+      expect(resultados.filter((r) => r.sent)).toHaveLength(10);
+      expect(enviados).toHaveLength(10);
+      await expect(report(new Error('falla tardía'))).resolves.toEqual({
+        sent: false, reason: 'per_load',
+      });
+    });
+
+    it('no pasa del tope diario y el contador del día cuenta cada envío', async () => {
+      const cache = cacheLenta();
+      const report = reportero({ cache, limits: { perLoad: 99, perDay: 20, perIssue: 99 } });
+      const resultados = await Promise.all(RAFAGA.map((m) => report(new Error(m))));
+      expect(resultados.filter((r) => r.sent)).toHaveLength(20);
+      expect(resultados.filter((r) => !r.sent)).toEqual(
+        Array(30).fill({ sent: false, reason: 'per_day' }),
+      );
+      expect(enviados).toHaveLength(20);
+      const dia = [...cache.almacen].find(([clave]) => clave.includes('day%3A'));
+      expect(dia?.[1]).toBe('20');
+    });
+
+    it('no pasa del tope por issue con copias del mismo fallo', async () => {
+      const report = reportero({
+        cache: cacheLenta(), limits: { perLoad: 99, perDay: 99, perIssue: 3 },
+      });
+      const resultados = await Promise.all(
+        Array.from({ length: 20 }, () => report(new Error('D1 caído'))),
+      );
+      expect(resultados.filter((r) => r.sent)).toHaveLength(3);
+      expect(enviados).toHaveLength(3);
+    });
+
+    it('un reporte que lanza no atasca la cola de los siguientes', async () => {
+      // El reloj se rompe al pedir el día, después de armar el envelope.
+      let lecturas = 0;
+      const report = reportero({
+        cache: cacheLenta(),
+        now: () => {
+          lecturas += 1;
+          if (lecturas === 2) throw new Error('reloj roto');
+          return NOW;
+        },
+      });
+      await expect(report(new Error('alfa'))).rejects.toThrow('reloj roto');
+      await expect(report(new Error('bravo'))).resolves.toEqual({ sent: true });
+    });
+
+    it('un DSN inválido no gasta el tope por isolate', async () => {
+      const cache = cacheLenta();
+      const limits = { perLoad: 1, perDay: 99, perIssue: 99 };
+      const malo = reportero({ cache, limits, dsn: 'https://clave@host/' });
+      const resultados = await Promise.all(['alfa', 'bravo'].map((m) => malo(new Error(m))));
+      expect(resultados).toEqual(Array(2).fill({ sent: false, reason: 'invalid_dsn' }));
+    });
+  });
+
   it('usa caches.default cuando existe y no se le pasa caché', async () => {
     const cache = cacheFalsa();
     vi.stubGlobal('caches', { default: cache });

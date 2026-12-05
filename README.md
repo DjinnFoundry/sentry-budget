@@ -63,6 +63,12 @@ colo**: el techo real es `perDay` por colo, no global. Es un límite de verdad y
 no cuesta nada; un contador exacto exigiría escribir en D1 desde el camino del
 error, que es justo lo que falla cuando D1 es el problema.
 
+La Cache API no tiene compare-and-set, así que los reportes de un isolate leen,
+deciden y suman de uno en uno, en cola: una ráfaga simultánea no pasa de ningún
+tope dentro del isolate. Entre isolates del mismo colo dos lecturas pueden
+cruzarse, pero cada isolate manda como mucho `perLoad`, así que lo que se escapa
+del día depende de cuántos isolates reciben a la vez, no del tamaño de la ráfaga.
+
 ### Un navegador, sin el SDK de Sentry
 
 ```ts
