@@ -90,13 +90,19 @@ async function bump(cache: CacheLike, { request, used }: Slot): Promise<void> {
   }
 }
 
+interface Envelope {
+  endpoint: string;
+  body: string;
+  headers: Record<string, string>;
+}
+
 function buildEnvelope(
   dsn: string,
   event: EventLike,
   options: WorkerReporterOptions,
   context: WorkerReportContext,
   nowMs: number,
-): { endpoint: string; body: string; headers: Record<string, string> } {
+): Envelope {
   const url = new URL(dsn);
   const projectId = url.pathname.replace(/^\/+/, '');
   if (!projectId || !url.username) throw new Error('DSN sin proyecto o sin clave');
@@ -164,6 +170,14 @@ export function fromError(error: unknown): EventLike {
  * `perLoad` no aplica aquí —un isolate no es una carga de página— así que el
  * tope por isolate se cuenta igual en memoria: corta un bucle dentro de una
  * misma invocación sin esperar a la caché.
+ *
+ * La Cache API no tiene compare-and-set: leer, decidir y sumar son tres pasos.
+ * Por eso los reportes de un isolate pasan esos pasos de uno en uno, en cola, y
+ * los tres topes son exactos dentro del isolate; sin ella, cincuenta reportes
+ * simultáneos leerían el mismo contador y saldrían todos. Entre isolates del mismo colo la carrera sigue —dos pueden leer
+ * el mismo valor a la vez—, pero cada uno manda como mucho `perLoad`, así que lo
+ * que se escapa está acotado por el número de isolates que reciben a la vez y
+ * no por el tamaño de la ráfaga. El envío va fuera de la cola.
  */
 export function createWorkerReporter(options: WorkerReporterOptions) {
   const limits = options.limits ?? WORKER_LIMITS;
@@ -171,18 +185,32 @@ export function createWorkerReporter(options: WorkerReporterOptions) {
   const cache = options.cache !== undefined ? options.cache : defaultCache();
   const origin = `https://sentry-budget.${options.name}.internal`;
   let sentThisIsolate = 0;
+  let turn: Promise<unknown> = Promise.resolve();
 
-  return async function report(
-    error: unknown,
-    context: WorkerReportContext = {},
-  ): Promise<WorkerReportResult> {
-    if (!options.dsn) return { sent: false, reason: 'no_dsn' };
-    const event = fromError(error);
+  /** Corre `step` cuando acaba el anterior. Si uno lanza, la cola sigue. */
+  function inTurn<T>(step: () => Promise<T>): Promise<T> {
+    const run = turn.then(step);
+    turn = run.catch(() => undefined);
+    return run;
+  }
 
+  /** Decide y cuenta. Devuelve el envelope si sale, o por qué no. */
+  async function admit(
+    dsn: string,
+    event: EventLike,
+    context: WorkerReportContext,
+  ): Promise<Envelope | WorkerReportResult> {
     // La parte pura decide el ruido y el tope por isolate sin tocar la caché;
     // los contadores de día e issue son asíncronos y van después.
     const local = decide({ event, counters: null, sentThisLoad: sentThisIsolate, limits });
     if (!local.send) return { sent: false, reason: local.reason };
+
+    let envelope: Envelope;
+    try {
+      envelope = buildEnvelope(dsn, event, options, context, now());
+    } catch {
+      return { sent: false, reason: 'invalid_dsn' };
+    }
 
     if (cache) {
       // Se lee todo, decide la política pura (issue antes que día) y solo se
@@ -203,18 +231,25 @@ export function createWorkerReporter(options: WorkerReporterOptions) {
       await Promise.all([bump(cache, total), bump(cache, perIssue)]);
     }
 
-    let envelope: ReturnType<typeof buildEnvelope>;
-    try {
-      envelope = buildEnvelope(options.dsn, event, options, context, now());
-    } catch {
-      return { sent: false, reason: 'invalid_dsn' };
-    }
-
     sentThisIsolate += 1;
-    const send = (options.fetchImpl ?? fetch)(envelope.endpoint, {
+    return envelope;
+  }
+
+  return async function report(
+    error: unknown,
+    context: WorkerReportContext = {},
+  ): Promise<WorkerReportResult> {
+    const { dsn } = options;
+    if (!dsn) return { sent: false, reason: 'no_dsn' };
+    const event = fromError(error);
+
+    const admitted = await inTurn(() => admit(dsn, event, context));
+    if ('sent' in admitted) return admitted;
+
+    const send = (options.fetchImpl ?? fetch)(admitted.endpoint, {
       method: 'POST',
-      headers: envelope.headers,
-      body: envelope.body,
+      headers: admitted.headers,
+      body: admitted.body,
     }).catch(() => undefined);
 
     if (context.ctx?.waitUntil) context.ctx.waitUntil(send);
