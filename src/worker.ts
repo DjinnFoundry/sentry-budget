@@ -205,9 +205,10 @@ export function createWorkerReporter(options: WorkerReporterOptions) {
     const local = decide({ event, counters: null, sentThisLoad: sentThisIsolate, limits });
     if (!local.send) return { sent: false, reason: local.reason };
 
+    const nowMs = now();
     let envelope: Envelope;
     try {
-      envelope = buildEnvelope(dsn, event, options, context, now());
+      envelope = buildEnvelope(dsn, event, options, context, nowMs);
     } catch {
       return { sent: false, reason: 'invalid_dsn' };
     }
@@ -215,7 +216,7 @@ export function createWorkerReporter(options: WorkerReporterOptions) {
     if (cache) {
       // Se lee todo, decide la política pura (issue antes que día) y solo se
       // suma si el evento sale: una copia rechazada no gasta el día de nadie.
-      const day = utcDay(now());
+      const day = utcDay(nowMs);
       const issue = fingerprint(event);
       const [total, perIssue] = await Promise.all([
         readSlot(cache, origin, `day:${day}`),
