@@ -318,18 +318,32 @@ describe('createWorkerReporter', () => {
     });
 
     it('un reporte que lanza no atasca la cola de los siguientes', async () => {
-      // El reloj se rompe al pedir el día, después de armar el envelope.
-      let lecturas = 0;
+      let relojRoto = true;
       const report = reportero({
         cache: cacheLenta(),
         now: () => {
-          lecturas += 1;
-          if (lecturas === 2) throw new Error('reloj roto');
+          if (relojRoto) {
+            relojRoto = false;
+            throw new Error('reloj roto');
+          }
           return NOW;
         },
       });
       await expect(report(new Error('alfa'))).rejects.toThrow('reloj roto');
       await expect(report(new Error('bravo'))).resolves.toEqual({ sent: true });
+    });
+
+    it('cuenta el evento en el día de su envelope aunque el reloj cruce la medianoche', async () => {
+      const cache = cacheLenta();
+      const antes = Date.parse('2026-10-06T23:59:59.999Z');
+      const despues = Date.parse('2026-10-07T00:00:00.000Z');
+      let lecturas = 0;
+      const report = reportero({ cache, now: () => (lecturas++ === 0 ? antes : despues) });
+      await expect(report(new Error('alfa'))).resolves.toEqual({ sent: true });
+      expect(JSON.stringify(enviados[0]?.init.body)).toContain('2026-10-06T23:59:59.999Z');
+      const claves = [...cache.almacen.keys()].map((clave) => decodeURIComponent(clave));
+      expect(claves.some((clave) => clave.includes('day:2026-10-06'))).toBe(true);
+      expect(claves.some((clave) => clave.includes('2026-10-07'))).toBe(false);
     });
 
     it('un DSN inválido no gasta el tope por isolate', async () => {
