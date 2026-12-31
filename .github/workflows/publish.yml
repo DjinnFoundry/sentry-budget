@@ -32,7 +32,7 @@ jobs:
       id-token: write # lo que firma la identidad del runner para OIDC
     steps:
       - uses: actions/checkout@v5
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
       # El Node de .node-version trae npm 11.x. Trusted publishing pide npm >= 11.5.1 y node
       # >= 22.14.0; el paso siguiente lo comprueba para que un cambio de imagen
       # del runner falle con un mensaje claro y no con un 401 incomprensible.
